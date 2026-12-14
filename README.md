@@ -1,3 +1,19 @@
+> **ROAR fork** of [christopherowen/spark-ds41f](https://github.com/christopherowen/spark-ds41f).
+>
+> This branch adds a replacement DSpark draft head, optional routed-expert
+> pruning during speculative verification, and changes to expert loading,
+> caching, and kernel dispatch.
+>
+> The published TP=2 benchmarks use approximate verification. Unpruned
+> verification is available separately (`SPARK_DS41F_MOE_SPEC_CAP_B=0`).
+>
+> [Fork documentation](roar/README.md) ·
+> [Benchmark report](roar/benchmarks/2026-12-14-roar-tp2-direct-sonar-matrix.json) ·
+> [Release and weights](https://github.com/ROAR-SYS/roar-ds41f/releases/tag/v1.0-roar) ·
+> [Upstream baseline](https://github.com/christopherowen/spark-ds41f/tree/84f5a6092ffbad80125a11b8dd3639eaa3de914f)
+
+---
+
 # spark-ds41f
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***
