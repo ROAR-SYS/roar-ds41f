@@ -1,0 +1,27 @@
+ROAR Overlay & Auxiliary Markov Drafter for spark-ds41f (`roar` branch)
+
+Upstream Attribution & Licenses:
+- `spark-ds41f`: Copyright Christopher Owen and contributors, licensed under the Apache License, Version 2.0 (see repository `LICENSE`).
+- `dgx-spark-memory-saver`: Copyright (c) 2026 Christopher Owen, licensed under the MIT License (reference config in `roar/memory-saver-580.142/`).
+
+Modified Upstream Files on branch `roar` (relative to upstream commit `84f5a6092`):
+1. `packages/spark_ds41/spark_ds41/model/dspark.py` — ROAR Markov in-loop override hook (`ROAR_DSPARK_MARKOV_PATH`).
+2. `packages/spark_ds41/spark_ds41/model/moe.py` — Speculative verification MoE routed-expert cap (`SPARK_DS41F_MOE_SPEC_CAP_B`, `SPARK_DS41F_MOE_SPEC_FLOOR`).
+3. `packages/spark_ds41/spark_ds41/tilelang/mhc.py` — Wave/R8 TileLang mHC kernel refinements.
+4. `packages/spark_ds41/spark_ds41/tilelang/pdl.py` — Wave/R8 PDL refinements.
+5. `packages/spark_ds41/spark_ds41/scheduler/mixin.py` — Wave/R8 scheduler tuning.
+6. `packages/spark_ds41/spark_ds41/sampling/tilelang_copy.py` — Wave/R8 TileLang draft-copy sampling updates.
+7. `packages/spark_ds41/spark_ds41/tilelang/moe.py` — R9.5 TileLang MoE dispatch & carving fast paths.
+8. `packages/spark_ds41/spark_ds41/expert_slots/cache.py` — R10C expert slot global-pool all-hit runner & priority I/O.
+9. `packages/spark_ds41/spark_ds41/expert_slots/_reader.c` — R10C CUDA stream query/sync native slot reader.
+
+Added Original Files under `roar/`:
+- `roar/README.md`
+- `roar/NOTICE-ROAR`
+- `roar/memory-saver-580.142/provenance-580.142.json`
+- `roar/memory-saver-580.142/compatibility.json`
+- `roar/benchmarks/2026-12-14-roar-tp2-direct-sonar-matrix.json`
+- `roar/scripts/launch-roar-tp2.sh`
+
+Separate Binary Release Asset (`v1.0-roar`):
+- `roar-dspark-markov-bf16.safetensors` (127 MB, 4 BF16 tensors; SHA-256 `4f6ee090c8d144751e13cda354229f1a36fe80edcf69f3acef3ce3b4bbc5bb65`).

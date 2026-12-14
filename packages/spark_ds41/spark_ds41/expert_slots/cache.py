@@ -1313,6 +1313,7 @@ class RouterLookaheadPredictor:
         self._pinned_topk_gpu: torch.Tensor | None = None
         self._pinned_topk_np: np.ndarray | None = None
         self._ready_event: torch.cuda.Event | None = None
+        self._la_snap_i32 = np.empty((8, 8), dtype=np.int32)
         if self.gate_weight.is_cuda and torch.cuda.is_available():
             self._ensure_async_buffers()
 
@@ -1406,9 +1407,8 @@ class RouterLookaheadPredictor:
             return [], None
         ranked: list[tuple[int, int]] = []
         seen: set[int] = set()
-        for col in range(cols):
-            for row in range(rows):
-                ei = int(arr[row, col])
+        for col, ids in enumerate(arr[:, :cols].T.tolist()):
+            for ei in ids:
                 if ei >= 0 and ei not in seen:
                     seen.add(ei)
                     ranked.append((ei, col))
@@ -1657,6 +1657,7 @@ class ExpertSlotCache:
         self._reader = None
         self._in_flight_lookahead: set[int] = set()
         self._w2_pending: bool = False
+        self._all_hit_graphs: dict[tuple, Any] = {}
         self.hits: int = 0
         self.misses: int = 0
         self.lookahead_submitted: int = 0
@@ -3370,6 +3371,17 @@ class GlobalExpertSlotPool:
             allocate_on_init
         )
         self._on_allocated_callbacks: list[Callable[[], None]] = []
+        self._all_hit_graph_enabled = os.getenv("VLLM_DS41_ALL_HIT_GRAPH", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self._spin_sync_us = int(os.getenv("VLLM_DS41_SPIN_SYNC_US", "150") or "0")
+        self._all_hit_graph_pool = None
+        self._all_hit_cap_stream = None
+        self._r95_cg_captures = 0
+        self._r95_cg_replays = 0
         if allocate_on_init:
             self._ensure_allocated()
 
@@ -3506,6 +3518,8 @@ class GlobalExpertSlotPool:
         self._topk_stage_i64_host, self._topk_stage_i64_gpu = alloc_pinned_aligned(
             (64 * 16,), torch.int64, device=self.device
         )
+        self._stage32_np = self._topk_stage_i32_host.numpy()
+        self._stage64_np = self._topk_stage_i64_host.numpy()
         if _HAS_TILELANG_OFFLOAD and self.device.type == "cuda":
             from spark_ds41.tilelang import prepare as _tl_prepare
 
@@ -3734,15 +3748,16 @@ class GlobalExpertSlotPool:
         self, rows_count: int, pred_grid: np.ndarray, actual_experts: set[int]
     ) -> None:
         b = 0 if rows_count <= 1 else (1 if rows_count <= 3 else 2)
-        n_r, n_c = pred_grid.shape
-        lim_c = min(8, int(n_c))
-        for c in range(lim_c):
-            for r_i in range(n_r):
-                ei = int(pred_grid[r_i, c])
-                if ei >= 0:
-                    self._la_col_tot[b, c] += 1.0
-                    if ei in actual_experts:
-                        self._la_col_hits[b, c] += 1.0
+        for c, ids in enumerate(pred_grid[:, :8].T.tolist()):
+            total = float(self._la_col_tot[b, c])
+            hits = float(self._la_col_hits[b, c])
+            for e in ids:
+                if e >= 0:
+                    total += 1.0
+                    if e in actual_experts:
+                        hits += 1.0
+            self._la_col_tot[b, c] = total
+            self._la_col_hits[b, c] = hits
 
     def _maybe_log_timing_step(self) -> None:
         cur = self.timing_summary()
@@ -3779,6 +3794,16 @@ class GlobalExpertSlotPool:
             d["bg_cancelled_unstarted"],
             d["bg_aborted_partial"],
         )
+        logger.warning(
+            "[r4_subphase] all_hit_layers=%d miss_layers=%d hit_plan_run=%.2fms la_outcome=%.2fms prot_builds=%d cg_cap=%d cg_rep=%d",
+            getattr(self, "_r4_all_hit_layers", 0),
+            getattr(self, "_r4_miss_layers", 0),
+            getattr(self, "_r4_hit_plan_run_ns", 0) / max(1, int(cur["decode_steps"])) / 1e6,
+            getattr(self, "_r4_la_outcome_ns", 0) / max(1, int(cur["decode_steps"])) / 1e6,
+            getattr(self, "_r4_prot_builds", 0),
+            getattr(self, "_r95_cg_captures", 0),
+            getattr(self, "_r95_cg_replays", 0),
+        )
 
     def enqueue_deferred_nowait(
         self, view_id: int, experts: Sequence[int], *, max_per_layer: int = 6
@@ -3810,6 +3835,7 @@ class GlobalExpertSlotPool:
         max_inflight: int = 2,
         protected_slots: set[int] | None = None,
         stream_synced: bool = True,
+        protect_last_hits: bool = False,
     ) -> int:
         if (
             self._reader is None
@@ -3847,6 +3873,7 @@ class GlobalExpertSlotPool:
                 max_bg_inflight=max_inflight,
                 stream_synced=stream_synced,
                 demand_nowait=True,
+                protect_last_hits=protect_last_hits,
             )
             submitted += n_sub
         return submitted
@@ -3947,6 +3974,10 @@ class GlobalExpertSlotPool:
             or file_idx < 0
             or not self.bg_inflight_map
             or not hasattr(self._mod, "cancel_stale_bg")
+        ):
+            return 0
+        if not any(
+            self.views[vid].file_idx == file_idx for vid, _exp in self.bg_inflight_map
         ):
             return 0
         unstarted_b, started_rdy_b, started_inf_b = self._mod.cancel_stale_bg(
@@ -4056,6 +4087,7 @@ class GlobalExpertSlotPool:
         stream_synced: bool = False,
         tick: int,
         candidate_probs: dict[int, float] | None = None,
+        protect_last_hits: bool = False,
     ) -> tuple[list[int], list[int]]:
         k = len(experts)
         if k == 0:
@@ -4093,7 +4125,16 @@ class GlobalExpertSlotPool:
                     if self._n_target_views > 0
                     else max(1, sum(1 for vw in self.views if not vw.nowait_decode))
                 )
-                picked_bytes = self._mod.pool_select_victims(
+                _use_v2 = bool(protect_last_hits) and hasattr(
+                    self._mod, "pool_select_victims_v2"
+                )
+                _sel = (
+                    self._mod.pool_select_victims_v2
+                    if _use_v2
+                    else self._mod.pool_select_victims
+                )
+                _sel_tail = (1,) if _use_v2 else ()
+                picked_bytes = _sel(
                     self._reader,
                     int(rem),
                     int(exclude_view_id),
@@ -4109,12 +4150,13 @@ class GlobalExpertSlotPool:
                     int(self.layer_slot_count.ctypes.data),
                     int(self.layer_min_floor.ctypes.data),
                     int(self.layer_slot_count.size),
+                    *_sel_tail,
                 )
                 if (len(picked_bytes) // 4) < rem and self.bg_inflight_map:
                     for _, bg_slot in list(self.bg_inflight_map.items()):
                         self._mod.wait_slot_ready(self._reader, bg_slot)
                     self.poll_completed_bg()
-                    picked_bytes = self._mod.pool_select_victims(
+                    picked_bytes = _sel(
                         self._reader,
                         int(rem),
                         int(exclude_view_id),
@@ -4130,6 +4172,7 @@ class GlobalExpertSlotPool:
                         int(self.layer_slot_count.ctypes.data),
                         int(self.layer_min_floor.ctypes.data),
                         int(self.layer_slot_count.size),
+                        *_sel_tail,
                     )
                 if picked_bytes:
                     picked_victims.extend(
@@ -4412,6 +4455,7 @@ class PooledLayerSlotView:
         self.prefill_windows: int = 0
         self.slots_filled_from_disk: int = 0
         self.slots_populated_in_ram: int = 0
+        self._all_hit_graphs: dict[tuple, Any] = {}
 
     @property
     def w13_tiles(self):
@@ -4706,6 +4750,7 @@ class PooledLayerSlotView:
         ranked_with_probs: Sequence[tuple[int, float]] | None = None,
         target_step: int | None = None,
         bg_tier: int | None = None,
+        protect_last_hits: bool = False,
     ) -> int:
         p = self.pool
         p.poll_completed_bg()
@@ -4768,6 +4813,7 @@ class PooledLayerSlotView:
             stream_synced=stream_synced,
             tick=tick,
             candidate_probs=cand_probs,
+            protect_last_hits=bool(protect_last_hits),
         )
         if not exps:
             return 0
@@ -4955,6 +5001,12 @@ class PooledLayerSlotView:
         tick: int,
         behind_demand: bool,
         protected_slots: set[int] | None = None,
+        protect_last_hits: bool = False,
+        stage_ptr: int = 0,
+        stage_n_elem: int = 0,
+        stage_topk: int = 0,
+        stage_is_i64: bool = False,
+        stage_np: np.ndarray | None = None,
     ) -> int:
         p = self.pool
         if (
@@ -4968,13 +5020,6 @@ class PooledLayerSlotView:
         n_pred_rows = min(int(live_rows), int(pre_staged_la_rows), 8)
         if n_pred_rows <= 0:
             return 0
-        ranked_cols, grid = predictor.collect_pre_synced_ranked_with_col_cpu(
-            n_pred_rows, max_pred_rows=8
-        )
-        if grid is not None:
-            next_view._last_la_grid = (n_pred_rows, grid)
-        if not ranked_cols:
-            return 0
         min_prob = 0.72 if behind_demand else 0.56
         cap = (
             min(2, p.lookahead_cap)
@@ -4983,12 +5028,102 @@ class PooledLayerSlotView:
         )
         max_inf = 4 if behind_demand else 6
         ranked_probs: list[tuple[int, float]] = []
-        for ei, col in ranked_cols:
-            pr = p.la_emp_prob(n_pred_rows, col)
-            if pr >= min_prob:
-                ranked_probs.append((ei, pr))
-        if not ranked_probs:
-            return 0
+        snap = getattr(predictor, "_la_snap_i32", None)
+        pinned = getattr(predictor, "_pinned_topk_np", None)
+        if (
+            snap is not None
+            and pinned is not None
+            and p._mod is not None
+            and hasattr(p._mod, "la_collect_cold")
+            and pinned.flags.c_contiguous
+            and p._la_col_hits.dtype == np.float64
+            and p._la_col_tot.dtype == np.float64
+            and p._la_col_hits.flags.c_contiguous
+            and p._la_col_tot.flags.c_contiguous
+        ):
+            rank_cols = min(8, int(pinned.shape[1]))
+            n_la_rows = min(int(n_pred_rows), int(pinned.shape[0]), 8)
+            collect_args = [
+                int(pinned.ctypes.data),
+                int(n_la_rows),
+                int(pinned.shape[1]),
+                int(rank_cols),
+                1 if pinned.dtype == np.int64 else 0,
+                int(next_view.expert_to_slot_np.ctypes.data),
+                int(next_view.num_experts),
+                int(p._la_col_hits.ctypes.data),
+                int(p._la_col_tot.ctypes.data),
+                float(min_prob),
+                int(snap.ctypes.data),
+            ]
+            if int(stage_ptr) > 0:
+                collect_args.extend(
+                    [
+                        int(stage_ptr),
+                        int(stage_n_elem),
+                        int(stage_topk),
+                        1 if stage_is_i64 else 0,
+                        int(self.num_experts),
+                    ]
+                )
+            try:
+                ranked_probs = p._mod.la_collect_cold(*collect_args)
+            except TypeError:
+                if int(stage_ptr) <= 0:
+                    raise
+                if not getattr(p, "_r10_la_fallback_warned", False):
+                    p._r10_la_fallback_warned = True
+                    logger.warning(
+                        "[r10] la_collect_cold 16-arg call failed with TypeError; fell back to 11-arg R9.5 ABI"
+                    )
+                ranked_probs = p._mod.la_collect_cold(*collect_args[:11])
+            next_view._last_la_grid = (n_la_rows, snap, rank_cols)
+            if not ranked_probs:
+                return 0
+        else:
+            ranked_cols, grid = predictor.collect_pre_synced_ranked_with_col_cpu(
+                n_pred_rows, max_pred_rows=8
+            )
+            if int(stage_ptr) != 0 and stage_np is not None and int(stage_topk) > 0 and grid is not None:
+                flat = np.asarray(stage_np).reshape(-1)
+                nexp = int(self.num_experts)
+                grid = np.array(grid, copy=True)
+                n_rows_fb = min(int(n_pred_rows), int(grid.shape[0]), 8)
+                ncols_fb = min(8, int(grid.shape[1]))
+                for r in range(n_rows_fb):
+                    live_r = False
+                    for k in range(int(stage_topk)):
+                        idx = r * int(stage_topk) + k
+                        if idx >= int(stage_n_elem) or idx >= int(flat.size):
+                            break
+                        rid = int(flat[idx])
+                        if 0 <= rid < nexp:
+                            live_r = True
+                            break
+                    if not live_r:
+                        grid[r, :] = -1
+                ranked_cols = []
+                seen_fb: set[int] = set()
+                for col in range(ncols_fb):
+                    for r in range(n_rows_fb):
+                        ei_fb = int(grid[r, col])
+                        if ei_fb >= 0 and ei_fb not in seen_fb:
+                            seen_fb.add(ei_fb)
+                            ranked_cols.append((ei_fb, col))
+            if grid is not None:
+                next_view._last_la_grid = (n_pred_rows, grid)
+            if not ranked_cols:
+                return 0
+            prev_col = -1
+            pr = 0.0
+            for ei, col in ranked_cols:
+                if col != prev_col:
+                    pr = p.la_emp_prob(n_pred_rows, col)
+                    prev_col = col
+                if pr >= min_prob and int(next_view.expert_to_slot_np[int(ei)]) < 0:
+                    ranked_probs.append((int(ei), pr))
+            if not ranked_probs:
+                return 0
         return next_view.prefetch_async(
             (),
             max_prefetch=cap,
@@ -5000,6 +5135,7 @@ class PooledLayerSlotView:
             ranked_with_probs=ranked_probs,
             target_step=tick + 1,
             bg_tier=int(getattr(p._mod, "BG_TIER_PRED", 0)),
+            protect_last_hits=bool(protect_last_hits),
         )
 
     def _enqueue_coordinated_lookahead_gpu(
@@ -5549,6 +5685,149 @@ class PooledLayerSlotView:
 
         return combine
 
+
+    def _r95_all_hit_plan_run(
+        self,
+        p,
+        plan,
+        x,
+        topk_ids,
+        topk_weights,
+        out,
+        workspace,
+        shared,
+        *,
+        pre_staged_topk: bool,
+    ):
+        def eager():
+            return plan.run(
+                x,
+                topk_ids,
+                topk_weights,
+                self.weights,
+                out,
+                workspace=workspace,
+                shared=shared,
+                expert_to_slot=self.expert_to_slot_gpu,
+                wait_w2=None,
+            )
+
+        if not (
+            getattr(p, "_all_hit_graph_enabled", False)
+            and pre_staged_topk
+            and out is not None
+            and workspace is not None
+            and x.values.is_cuda
+        ):
+            return eager()
+        if torch.cuda.is_current_stream_capturing():
+            return eager()
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+        if BreakableCUDAGraphCapture.is_active():
+            return eager()
+        from spark_ds41.tilelang import prepare as _tl_prepare
+
+        if not _tl_prepare.is_frozen():
+            return eager()
+        shared_se = None
+        shared_inp = None
+        if callable(shared):
+            if getattr(shared, "_is_deferred_shared_fn", False) is not True:
+                return eager()
+            shared_se = shared._shared_experts
+            shared_inp = shared_se._deferred_input
+            if not isinstance(shared_inp, torch.Tensor) or shared_se._output[shared_se._output_idx] is not None:
+                return eager()
+        else:
+            if shared is None:
+                shared_inp = None
+            elif isinstance(shared, torch.Tensor):
+                shared_inp = shared
+            else:
+                return eager()
+        rows, topk = topk_ids.shape
+        gkey = (
+            int(rows),
+            int(topk),
+            topk_ids.dtype,
+            int(x.rows.data_ptr()),
+            int(x.values.data_ptr()),
+            int(x.scales.data_ptr()),
+            int(topk_ids.data_ptr()),
+            int(topk_weights.data_ptr()),
+            int(out.data_ptr()),
+            int(workspace.data_ptr()),
+            int(self.expert_to_slot_gpu.data_ptr()),
+            id(shared_se) if shared_se is not None else 0,
+            int(shared_inp.data_ptr()) if shared_inp is not None else 0,
+            int(shared_se._output_idx) if shared_se is not None else -1,
+            id(plan),
+            int(workspace.numel()),
+            topk_weights.dtype,
+            out.dtype,
+            (tuple(shared_inp.shape), shared_inp.dtype) if shared_inp is not None else None,
+        )
+        if shared_se is not None and not (
+            shared_inp is None
+            or (
+                shared_inp.data_ptr() == x.rows.data_ptr()
+                and tuple(shared_inp.shape) == tuple(x.rows.shape)
+            )
+        ):
+            return eager()
+        graphs = self._all_hit_graphs
+        if gkey in graphs:
+            if shared_se is not None:
+                shared_se._deferred_input = None
+                shared_se._output[shared_se._output_idx] = None
+            graphs[gkey].replay()
+            p._r95_cg_replays += 1
+            return out
+        if len(graphs) >= 16:
+            return eager()
+        if p._all_hit_graph_pool is None:
+            p._all_hit_graph_pool = torch.cuda.graph_pool_handle()
+        if p._all_hit_cap_stream is None:
+            p._all_hit_cap_stream = torch.cuda.Stream(device=self.device)
+        g = torch.cuda.CUDAGraph()
+        from spark_ds41.tilelang.linear import provide_mxfp8
+
+        cur_stream = torch.cuda.current_stream(self.device)
+        cap_stream = p._all_hit_cap_stream
+        cap_stream.wait_stream(cur_stream)
+        try:
+            with torch.cuda.stream(cap_stream):
+                g.capture_begin(pool=p._all_hit_graph_pool, capture_error_mode="thread_local")
+                try:
+                    with provide_mxfp8(x):
+                        plan.run(
+                            x,
+                            topk_ids,
+                            topk_weights,
+                            self.weights,
+                            out,
+                            workspace=workspace,
+                            shared=shared,
+                            expert_to_slot=self.expert_to_slot_gpu,
+                            wait_w2=None,
+                        )
+                finally:
+                    g.capture_end()
+        except Exception:
+            if shared_se is not None:
+                shared_se._deferred_input = shared_inp
+                shared_se._output[shared_se._output_idx] = None
+            return eager()
+        cur_stream.wait_stream(cap_stream)
+        if shared_se is not None:
+            shared_se._deferred_input = None
+            shared_se._output[shared_se._output_idx] = None
+        graphs[gkey] = g
+        p._r95_cg_captures += 1
+        g.replay()
+        return out
+
     def _run_resident_first_decode_fast(
         self,
         plan,
@@ -5596,7 +5875,19 @@ class PooledLayerSlotView:
                         pre_staged_la_rows = int(
                             enq_cap(lookahead_hidden, max_pred_rows=8)
                         )
-            torch.cuda.current_stream(self.device).synchronize()
+            if (
+                p._spin_sync_us > 0
+                and p._mod is not None
+                and hasattr(p._mod, "stream_sync_spin")
+            ):
+                rc = p._mod.stream_sync_spin(
+                    int(torch.cuda.current_stream(self.device).cuda_stream),
+                    int(p._spin_sync_us),
+                )
+                if rc < 0:
+                    torch.cuda.current_stream(self.device).synchronize()
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
         else:
             stage_host[:n_elem].copy_(topk_ids.reshape(-1))
         p.host_sync_ns += time.perf_counter_ns() - t_sync0
@@ -5614,6 +5905,17 @@ class PooledLayerSlotView:
             p._w2_pending = False
         p.poll_completed_bg()
 
+        want_hit_bytes = 1 if (p.priority_io and bool(p._deferred_nowait_queue)) else 0
+        _split = (
+            p._mod.decode_split_routes_v2
+            if hasattr(p._mod, "decode_split_routes_v2")
+            else p._mod.decode_split_routes
+        )
+        _split_tail = (
+            (p._reader, int(want_hit_bytes))
+            if hasattr(p._mod, "decode_split_routes_v2")
+            else ()
+        )
         (
             n_hits,
             n_misses,
@@ -5621,7 +5923,7 @@ class PooledLayerSlotView:
             max_live_row,
             miss_bytes,
             hit_bytes,
-        ) = p._mod.decode_split_routes(
+        ) = _split(
             int(stage_host.data_ptr()),
             int(n_elem),
             1 if is_i64 else 0,
@@ -5638,17 +5940,40 @@ class PooledLayerSlotView:
             float(p.max_score),
             int(topk),
             int(p.total_slots),
+            *_split_tail,
         )
+        self._r9_hits_live = bool(hasattr(p._mod, "decode_split_routes_v2") and n_hits > 0)
         self.hits += int(n_hits)
         self.lookahead_hits += int(la_promoted)
 
         if self._last_la_grid is not None:
-            la_r, la_g = self._last_la_grid
+            la_pack = self._last_la_grid
             self._last_la_grid = None
             if max_live_row > 0:
-                st_np = stage_host.numpy()[: max_live_row * topk]
-                actual_set = {int(v) for v in st_np.tolist() if v >= 0}
-                p.record_la_outcomes(la_r, la_g, actual_set)
+                _t_la0 = time.perf_counter_ns()
+                buf = p._stage64_np if is_i64 else p._stage32_np
+                actual = buf[: max_live_row * topk]
+                if (
+                    len(la_pack) == 3
+                    and hasattr(p._mod, "la_record_outcomes")
+                    and la_pack[1].dtype == np.int32
+                    and la_pack[1].flags.c_contiguous
+                ):
+                    la_r, snap, rank_cols = la_pack
+                    p._mod.la_record_outcomes(
+                        int(snap.ctypes.data),
+                        int(la_r),
+                        int(rank_cols),
+                        int(actual.ctypes.data),
+                        int(actual.size),
+                        1 if is_i64 else 0,
+                        int(p._la_col_hits.ctypes.data),
+                        int(p._la_col_tot.ctypes.data),
+                    )
+                else:
+                    la_r, la_g = la_pack[0], la_pack[1]
+                    p.record_la_outcomes(la_r, la_g, set(actual.tolist()))
+                p._r4_la_outcome_ns = getattr(p, "_r4_la_outcome_ns", 0) + (time.perf_counter_ns() - _t_la0)
 
         if n_hits == 0 and n_misses == 0:
             if self.file_idx >= 0:
@@ -5675,9 +6000,9 @@ class PooledLayerSlotView:
             )
 
         if n_misses == 0:
+            p._r4_all_hit_layers = getattr(p, "_r4_all_hit_layers", 0) + 1
             if self.file_idx >= 0:
                 p.cancel_stale_bg_for_view(self.file_idx, tick)
-            hit_prot = set(np.frombuffer(hit_bytes, dtype=np.int32).tolist())
             la_sub = 0
             la_ticket = None
             if next_lookahead is not None and p.lookahead_cap > 0:
@@ -5688,7 +6013,12 @@ class PooledLayerSlotView:
                         pre_staged_la_rows=pre_staged_la_rows,
                         tick=tick,
                         behind_demand=False,
-                        protected_slots=hit_prot,
+                        protected_slots=None,
+                        stage_ptr=int(stage_host.data_ptr()),
+                        stage_n_elem=int(n_elem),
+                        stage_topk=int(topk),
+                        stage_is_i64=bool(is_i64),
+                        stage_np=(p._stage64_np if is_i64 else p._stage32_np),
                     )
                 else:
                     la_ticket = self._enqueue_coordinated_lookahead_gpu(
@@ -5697,17 +6027,19 @@ class PooledLayerSlotView:
                         lookahead_hidden,
                         live_rows_hint=max_live_row,
                     )
-            res = plan.run(
+            _t_pr0 = time.perf_counter_ns()
+            res = self._r95_all_hit_plan_run(
+                p,
+                plan,
                 x,
                 topk_ids,
                 topk_weights,
-                self.weights,
                 out,
-                workspace=workspace,
-                shared=shared,
-                expert_to_slot=self.expert_to_slot_gpu,
-                wait_w2=None,
+                workspace,
+                shared,
+                pre_staged_topk=pre_staged_topk,
             )
+            p._r4_hit_plan_run_ns = getattr(p, "_r4_hit_plan_run_ns", 0) + (time.perf_counter_ns() - _t_pr0)
             if la_ticket is not None:
                 la_sub = self._finish_coordinated_lookahead_cpu(
                     la_ticket,
@@ -5715,16 +6047,24 @@ class PooledLayerSlotView:
                     allow_behind_demand=False,
                     max_bg_inflight=6,
                 )
-            if p.priority_io and la_sub == 0:
+            if p.priority_io and la_sub == 0 and p._deferred_nowait_queue:
+                hit_prot = (
+                    set(np.frombuffer(hit_bytes, dtype=np.int32).tolist())
+                    if hit_bytes
+                    else None
+                )
+                p._r4_prot_builds = getattr(p, "_r4_prot_builds", 0) + 1
                 p.drain_deferred_nowait_if_idle(
                     max_inflight=2,
                     protected_slots=hit_prot,
                     stream_synced=True,
+                    protect_last_hits=bool(self._r9_hits_live and not hit_bytes),
                 )
             p.host_route_evict_ns += max(
                 0, (time.perf_counter_ns() - t_host0) - io_wait_ns
             )
             return res
+        p._r4_miss_layers = getattr(p, "_r4_miss_layers", 0) + 1
 
         miss_list = np.frombuffer(miss_bytes, dtype=np.int32).tolist()
 
@@ -5824,6 +6164,11 @@ class PooledLayerSlotView:
                         tick=tick,
                         behind_demand=bool(raw_misses_0 or prom_bytes_0),
                         protected_slots=prot_all0,
+                        stage_ptr=int(stage_host.data_ptr()),
+                        stage_n_elem=int(n_elem),
+                        stage_topk=int(topk),
+                        stage_is_i64=bool(is_i64),
+                        stage_np=(p._stage64_np if is_i64 else p._stage32_np),
                     )
                 elif la_ticket is not None:
                     self._finish_coordinated_lookahead_cpu(
@@ -5877,7 +6222,12 @@ class PooledLayerSlotView:
             miss_ids = self._miss_i32_gpu[:n_elem].view(rows, topk)
         combine_route_pos = self._combine_pos_gpu[:n_elem].view(rows, topk)
 
-        hit_slots_list = np.frombuffer(hit_bytes, dtype=np.int32).tolist()
+        use_last_hits = bool(self._r9_hits_live and n_hits > 0 and n_misses > 0)
+        hit_slots_list = (
+            []
+            if use_last_hits or not hit_bytes
+            else np.frombuffer(hit_bytes, dtype=np.int32).tolist()
+        )
         raw_misses: list[int] = []
         bg_wait_slots: list[tuple[int, int]] = []
         for ei in miss_list:
@@ -5912,7 +6262,15 @@ class PooledLayerSlotView:
         miss_slots_allocated: list[int] = []
         if raw_misses:
             fidx = self._ensure_file_registered()
-            protected = set(hit_slots_list) | {s for _, s in bg_wait_slots}
+            protected = (
+                {s for _, s in bg_wait_slots}
+                if use_last_hits
+                else set(hit_slots_list) | {s for _, s in bg_wait_slots}
+            )
+            if use_last_hits and len(raw_misses) > 64:
+                _ids = (p._stage64_np if is_i64 else p._stage32_np)[:n_elem]
+                _s = self.expert_to_slot_np[_ids[(_ids >= 0) & (_ids < self.num_experts)]]
+                protected = set(protected) | set(_s[_s >= 0].tolist())
             alloc_exps, miss_slots_allocated = p.allocate_slots(
                 self.view_id,
                 raw_misses,
@@ -5921,6 +6279,7 @@ class PooledLayerSlotView:
                 probationary=False,
                 stream_synced=True,
                 tick=tick,
+                protect_last_hits=use_last_hits,
             )
             if len(alloc_exps) < len(raw_misses):
                 raise RuntimeError(
@@ -5992,11 +6351,8 @@ class PooledLayerSlotView:
         if callable(shared):
             shared = shared()
 
-        prot_all = (
-            set(hit_slots_list)
-            | set(miss_slots_allocated)
-            | {s for _, s in bg_wait_slots}
-        )
+        prot_extra = set(miss_slots_allocated) | {s for _, s in bg_wait_slots}
+        prot_all = prot_extra if use_last_hits else (set(hit_slots_list) | prot_extra)
         if next_lookahead is not None and p.lookahead_cap > 0:
             if pre_staged_la_rows > 0:
                 self._submit_pre_synced_lookahead(
@@ -6006,6 +6362,12 @@ class PooledLayerSlotView:
                     tick=tick,
                     behind_demand=bool(raw_misses or prom_bytes),
                     protected_slots=prot_all,
+                    protect_last_hits=use_last_hits,
+                    stage_ptr=int(stage_host.data_ptr()),
+                    stage_n_elem=int(n_elem),
+                    stage_topk=int(topk),
+                    stage_is_i64=bool(is_i64),
+                    stage_np=(p._stage64_np if is_i64 else p._stage32_np),
                 )
             elif la_ticket is not None:
                 self._finish_coordinated_lookahead_cpu(
@@ -6067,6 +6429,7 @@ class PooledLayerSlotView:
                     max_inflight=2,
                     protected_slots=prot_all,
                     stream_synced=True,
+                    protect_last_hits=use_last_hits,
                 )
             return res
 

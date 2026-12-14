@@ -1265,6 +1265,22 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
+        import os as _os
+        _roar_markov_overrides: dict[str, torch.Tensor] = {}
+        _roar_markov_applied = 0
+        _roar_markov_path = _os.environ.get("ROAR_DSPARK_MARKOV_PATH", "")
+        if _roar_markov_path and _os.path.isfile(_roar_markov_path):
+            from safetensors.torch import load_file as _st_load_file
+            _roar_keymap = {
+                "mtp.2.markov_head.embed.weight": "model.markov_head.markov_w1.weight",
+                "mtp.2.markov_head.head.weight": "model.markov_head.markov_w2.weight",
+                "mtp.2.confidence_head.proj.weight": "model.confidence_head.proj.weight",
+                "mtp.2.norm.weight": "model.norm.weight",
+            }
+            for _rk, _rt in _st_load_file(_roar_markov_path, device="cpu").items():
+                _mk = _roar_keymap.get(_rk)
+                if _mk:
+                    _roar_markov_overrides[_mk] = _rt
         loaded_params: set[str] = set()
         loaded_confidence_head = False
 
@@ -1357,6 +1373,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
                         ".ffn.gate.bias", ".ffn.gate.e_score_correction_bias"
                     )
                 param = params_dict[name]
+                if name in _roar_markov_overrides:
+                    loaded_weight = _roar_markov_overrides[name].to(dtype=param.dtype)
+                    _roar_markov_applied += 1
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
@@ -1367,6 +1386,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
             raise RuntimeError("The DSpark NVFP4 draft head was not loaded")
         if self.model.confidence_head is not None and not loaded_confidence_head:
             self.model.confidence_head = None
+        if _roar_markov_applied:
+            logger.info_once(
+                "Applied ROAR-DSPARK Markov in-loop override: %d tensors",
+                _roar_markov_applied,
+            )
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 

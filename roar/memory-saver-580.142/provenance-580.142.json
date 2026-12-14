@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://github.com/NVIDIA/open-gpu-kernel-modules",
+    "tag": "580.142",
+    "package": "nvidia-kernel-source-580-open",
+    "package_version": "580.142-0ubuntu0.24.04.1",
+    "source_root": "/usr/src/nvidia-580.142",
+    "file_sha256": {
+      "nvidia-uvm/uvm_mmu.c": "61dcbb1826e6104452d82d319b5b8c810e328e6a606f619e0efaa273d162bdea",
+      "nvidia-uvm/uvm_mmu.h": "9676e8dd2e3ce37390fdac6a8dd18d728d23e81ce4f47f7978971928ec9ba419"
+    }
+  },
+  "tested_kernel": "6.17.0-1014-nvidia-64k"
+}

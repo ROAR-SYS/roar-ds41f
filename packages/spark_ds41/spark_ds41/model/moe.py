@@ -183,6 +183,39 @@ def make_deepseek_v4_expert_params_mapping(
         ]
     ]
 
+
+import os as _moe_spec_os
+_MOE_SPEC_CAP_B = int(_moe_spec_os.environ.get("SPARK_DS41F_MOE_SPEC_CAP_B", "0") or "0")
+_MOE_SPEC_FLOOR = int(_moe_spec_os.environ.get("SPARK_DS41F_MOE_SPEC_FLOOR", "2") or "2")
+
+def _apply_moe_spec_cap(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _MOE_SPEC_CAP_B <= 0:
+        return topk_weights, topk_ids
+    m, k = topk_ids.shape
+    if m < 2 or m > 24 or _MOE_SPEC_CAP_B >= num_experts:
+        return topk_weights, topk_ids
+    scores = torch.zeros(
+        num_experts, device=topk_weights.device, dtype=topk_weights.dtype
+    )
+    scores.scatter_add_(0, topk_ids.reshape(-1).long(), topk_weights.reshape(-1))
+    _, top_e = torch.topk(scores, k=_MOE_SPEC_CAP_B)
+    in_budget = torch.zeros(num_experts, device=topk_ids.device, dtype=torch.bool)
+    in_budget.scatter_(0, top_e, True)
+    slot_idx = torch.arange(k, device=topk_ids.device).unsqueeze(0)
+    keep = (slot_idx < _MOE_SPEC_FLOOR) | in_budget[topk_ids.long()]
+    orig_sum = topk_weights.sum(dim=-1, keepdim=True)
+    new_w = torch.where(keep, topk_weights, torch.zeros_like(topk_weights))
+    new_sum = new_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    new_w = new_w * (orig_sum / new_sum)
+    fallback_id = topk_ids[:, :1].expand_as(topk_ids)
+    new_ids = torch.where(keep, topk_ids, fallback_id)
+    return new_w, new_ids
+
+
 class DeepseekV4MegaMoEExperts(nn.Module):
     _symm_buffer_cache: dict[tuple[int, int, int, int, int, int, int, int], object] = {}
 
@@ -1167,6 +1200,9 @@ class DeepseekV4MoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             bias_vl=bias_vl.data if bias_vl is not None else None,
             image_sentinel_lo=self.image_sentinel_lo if bias_vl is not None else 0,
+        )
+        topk_weights, topk_ids = _apply_moe_spec_cap(
+            topk_weights, topk_ids, self.n_routed_experts
         )
         activation_clamp = (
             float(self.swiglu_limit) if self.swiglu_limit is not None else None

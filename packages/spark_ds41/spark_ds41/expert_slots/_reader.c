@@ -39,6 +39,181 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <dlfcn.h>
+#include <pthread.h>
+
+/* cudaErrorNotReady from spark-ds41f /usr/local/cuda/include/driver_types.h:779 */
+#define R95_CUDA_SUCCESS 0
+#define R95_CUDA_ERROR_NOT_READY 600
+
+typedef int (*r95_cuda_stream_fn)(void *);
+typedef int (*r95_cuda_err_fn)(void);
+
+static r95_cuda_stream_fn r95_cuda_query = NULL;
+static r95_cuda_stream_fn r95_cuda_sync = NULL;
+static r95_cuda_err_fn r95_cuda_get_last_error = NULL;
+static int r95_cuda_syms_failed = 0;
+static void *r95_cuda_handles[2];
+static pthread_once_t r95_cuda_once = PTHREAD_ONCE_INIT;
+
+static r95_cuda_stream_fn r95_load_sym(void *handle, const char *name) {
+    void *sym;
+    r95_cuda_stream_fn fn;
+    if (handle == NULL || name == NULL) {
+        return NULL;
+    }
+    (void)dlerror();
+    sym = dlsym(handle, name);
+    if (sym == NULL) {
+        return NULL;
+    }
+    memset(&fn, 0, sizeof(fn));
+    memcpy(&fn, &sym, sizeof(sym) < sizeof(fn) ? sizeof(sym) : sizeof(fn));
+    return fn;
+}
+
+static r95_cuda_err_fn r95_load_err_sym(void *handle, const char *name) {
+    void *sym;
+    r95_cuda_err_fn fn;
+    if (handle == NULL || name == NULL) {
+        return NULL;
+    }
+    (void)dlerror();
+    sym = dlsym(handle, name);
+    if (sym == NULL) {
+        return NULL;
+    }
+    memset(&fn, 0, sizeof(fn));
+    memcpy(&fn, &sym, sizeof(sym) < sizeof(fn) ? sizeof(sym) : sizeof(fn));
+    return fn;
+}
+
+static void r95_init_cuda_syms(void) {
+    const char *libs[] = {"libcudart.so", "libcudart.so.13", NULL};
+    void *cands[5];
+    int nh = 0;
+    int nc = 0;
+    int i;
+    cands[nc++] = RTLD_DEFAULT;
+    for (i = 0; libs[i] != NULL && nh < 2; i++) {
+        void *h = dlopen(libs[i], RTLD_LAZY | RTLD_NOLOAD);
+        if (h == NULL) {
+            h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (h != NULL) {
+            r95_cuda_handles[nh++] = h;
+            cands[nc++] = h;
+        }
+    }
+    for (i = 0; i < nc && r95_cuda_query == NULL; i++) {
+        r95_cuda_query = r95_load_sym(cands[i], "cudaStreamQuery");
+    }
+    for (i = 0; i < nc && r95_cuda_sync == NULL; i++) {
+        r95_cuda_sync = r95_load_sym(cands[i], "cudaStreamSynchronize");
+    }
+    for (i = 0; i < nc && r95_cuda_get_last_error == NULL; i++) {
+        r95_cuda_get_last_error = r95_load_err_sym(cands[i], "cudaGetLastError");
+    }
+    if (r95_cuda_query == NULL || r95_cuda_sync == NULL || r95_cuda_get_last_error == NULL) {
+        r95_cuda_syms_failed = 1;
+    }
+}
+
+static void r95_yield(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static int64_t r95_elapsed_ns(const struct timespec *t0, const struct timespec *now) {
+    return (int64_t)(now->tv_sec - t0->tv_sec) * 1000000000LL +
+           (int64_t)(now->tv_nsec - t0->tv_nsec);
+}
+
+static void r95_clear_not_ready(int st) {
+    if (st == R95_CUDA_ERROR_NOT_READY && r95_cuda_get_last_error != NULL) {
+        (void)r95_cuda_get_last_error();
+    }
+}
+
+static int stream_sync_spin(unsigned long long stream_ptr, int spin_us, int *cuda_err_out) {
+    void *stream;
+    int st;
+    struct timespec t0, now;
+    int64_t limit;
+    pthread_once(&r95_cuda_once, r95_init_cuda_syms);
+    if (cuda_err_out == NULL) {
+        return -1;
+    }
+    *cuda_err_out = 0;
+    if (r95_cuda_syms_failed || spin_us < 0) {
+        return -1;
+    }
+    stream = (void *)(uintptr_t)stream_ptr;
+    st = r95_cuda_query(stream);
+    if (st == R95_CUDA_SUCCESS) {
+        return 0;
+    }
+    if (st == R95_CUDA_ERROR_NOT_READY) {
+        r95_clear_not_ready(st);
+    } else {
+        *cuda_err_out = st;
+        return -2;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+        return -1;
+    }
+    limit = (int64_t)spin_us * 1000;
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return -1;
+        }
+        if (r95_elapsed_ns(&t0, &now) >= limit) {
+            break;
+        }
+        r95_yield();
+        st = r95_cuda_query(stream);
+        if (st == R95_CUDA_SUCCESS) {
+            return 0;
+        }
+        if (st == R95_CUDA_ERROR_NOT_READY) {
+            r95_clear_not_ready(st);
+        } else {
+            *cuda_err_out = st;
+            return -2;
+        }
+    }
+    st = r95_cuda_sync(stream);
+    if (st != R95_CUDA_SUCCESS) {
+        *cuda_err_out = st;
+        return -2;
+    }
+    return 1;
+}
+
+static PyObject *py_stream_sync_spin(PyObject *self, PyObject *args) {
+    unsigned long long stream_ptr;
+    int spin_us;
+    int rc;
+    int cuda_err;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "Ki", &stream_ptr, &spin_us)) {
+        return NULL;
+    }
+    cuda_err = 0;
+    Py_BEGIN_ALLOW_THREADS
+    rc = stream_sync_spin(stream_ptr, spin_us, &cuda_err);
+    Py_END_ALLOW_THREADS
+    if (rc == -2) {
+        PyErr_Format(PyExc_RuntimeError, "cuda stream sync failed: %d", cuda_err);
+        return NULL;
+    }
+    return PyLong_FromLong(rc);
+}
+
+
 #define READER_CAPSULE "vllm.expert_slots.reader"
 #define ABI_VERSION 2
 #define RING_DEPTH 1024u
@@ -191,6 +366,8 @@ typedef struct {
     uint64_t contiguous_slot_pairs;
     int64_t *evict_lc_scratch;
     uint8_t *evict_prot_scratch;
+    int32_t last_hit_slots[1024];
+    int last_n_hits;
 } expert_slot_reader_t;
 
 typedef struct {
@@ -2671,47 +2848,26 @@ static void heap_sift_down(slot_prio_t *heap, int k, int idx) {
     }
 }
 
-static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
-    (void)self;
-    unsigned long long topk_ptr = 0;
-    int n_elem = 0;
-    int is_int64 = 0;
-    int num_experts = 0;
-    unsigned long long e2s_ptr = 0;
-    unsigned long long hit_out_ptr = 0;
-    unsigned long long miss_out_ptr = 0;
-    unsigned long long combine_pos_ptr = 0;
-    unsigned long long slot_prob_ptr = 0;
-    unsigned long long slot_lc_ptr = 0;
-    unsigned long long slot_score_ptr = 0;
-    unsigned long long exp_scores_ptr = 0;
-    long long tick = 0;
-    double max_score_d = 32.0;
-    int topk_cols = 8;
-    int total_slots = 0;
-
-    if (!PyArg_ParseTuple(
-            args,
-            "KiiiKKKKKKKKLdii",
-            &topk_ptr,
-            &n_elem,
-            &is_int64,
-            &num_experts,
-            &e2s_ptr,
-            &hit_out_ptr,
-            &miss_out_ptr,
-            &combine_pos_ptr,
-            &slot_prob_ptr,
-            &slot_lc_ptr,
-            &slot_score_ptr,
-            &exp_scores_ptr,
-            &tick,
-            &max_score_d,
-            &topk_cols,
-            &total_slots
-        )) {
-        return NULL;
-    }
+static PyObject *decode_split_routes_impl(
+    unsigned long long topk_ptr,
+    int n_elem,
+    int is_int64,
+    int num_experts,
+    unsigned long long e2s_ptr,
+    unsigned long long hit_out_ptr,
+    unsigned long long miss_out_ptr,
+    unsigned long long combine_pos_ptr,
+    unsigned long long slot_prob_ptr,
+    unsigned long long slot_lc_ptr,
+    unsigned long long slot_score_ptr,
+    unsigned long long exp_scores_ptr,
+    long long tick,
+    double max_score_d,
+    int topk_cols,
+    int total_slots,
+    PyObject *capsule,
+    int want_hit_bytes
+) {
     if (n_elem <= 0 || n_elem > 1024 || num_experts <= 0 || num_experts > 1024 || topk_cols <= 0) {
         PyErr_SetString(PyExc_ValueError, "decode_split_routes geometry out of range");
         return NULL;
@@ -2727,8 +2883,8 @@ static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
 
     uint64_t seen_hit[16] = {0};
     uint64_t seen_miss[16] = {0};
-    int32_t hit_slots[512];
-    int32_t miss_exps[512];
+    int32_t hit_slots[1024];
+    int32_t miss_exps[1024];
     int n_hits = 0;
     int n_misses = 0;
     int la_promoted = 0;
@@ -2833,22 +2989,140 @@ static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
         miss_exps[j + 1] = key;
     }
 
+    if (capsule != NULL && capsule != Py_None) {
+        expert_slot_reader_t *r = get_reader(capsule);
+        if (r == NULL) {
+            return NULL;
+        }
+        int n_save = n_hits;
+        if (n_save > 1024) {
+            n_save = 1024;
+        }
+        if (n_save > 0) {
+            memcpy(r->last_hit_slots, hit_slots, (size_t)n_save * sizeof(int32_t));
+        }
+        r->last_n_hits = n_save;
+    }
+
     PyObject *miss_bytes = PyBytes_FromStringAndSize(
         (const char *)miss_exps, (Py_ssize_t)n_misses * (Py_ssize_t)sizeof(int32_t)
     );
-    PyObject *hit_bytes = PyBytes_FromStringAndSize(
-        (const char *)hit_slots, (Py_ssize_t)n_hits * (Py_ssize_t)sizeof(int32_t)
-    );
-    if (miss_bytes == NULL || hit_bytes == NULL) {
+    PyObject *hit_obj = NULL;
+    if (want_hit_bytes) {
+        hit_obj = PyBytes_FromStringAndSize(
+            (const char *)hit_slots, (Py_ssize_t)n_hits * (Py_ssize_t)sizeof(int32_t)
+        );
+    } else {
+        hit_obj = Py_None;
+        Py_INCREF(Py_None);
+    }
+    if (miss_bytes == NULL || hit_obj == NULL) {
         Py_XDECREF(miss_bytes);
-        Py_XDECREF(hit_bytes);
+        Py_XDECREF(hit_obj);
         return NULL;
     }
-    return Py_BuildValue("iiiiNN", n_hits, n_misses, la_promoted, max_live_row, miss_bytes, hit_bytes);
+    return Py_BuildValue("iiiiNN", n_hits, n_misses, la_promoted, max_live_row, miss_bytes, hit_obj);
 }
 
-static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
+static PyObject *py_decode_split_routes(PyObject *self, PyObject *args) {
     (void)self;
+    unsigned long long topk_ptr = 0;
+    int n_elem = 0;
+    int is_int64 = 0;
+    int num_experts = 0;
+    unsigned long long e2s_ptr = 0;
+    unsigned long long hit_out_ptr = 0;
+    unsigned long long miss_out_ptr = 0;
+    unsigned long long combine_pos_ptr = 0;
+    unsigned long long slot_prob_ptr = 0;
+    unsigned long long slot_lc_ptr = 0;
+    unsigned long long slot_score_ptr = 0;
+    unsigned long long exp_scores_ptr = 0;
+    long long tick = 0;
+    double max_score_d = 32.0;
+    int topk_cols = 8;
+    int total_slots = 0;
+    if (!PyArg_ParseTuple(
+            args,
+            "KiiiKKKKKKKKLdii",
+            &topk_ptr,
+            &n_elem,
+            &is_int64,
+            &num_experts,
+            &e2s_ptr,
+            &hit_out_ptr,
+            &miss_out_ptr,
+            &combine_pos_ptr,
+            &slot_prob_ptr,
+            &slot_lc_ptr,
+            &slot_score_ptr,
+            &exp_scores_ptr,
+            &tick,
+            &max_score_d,
+            &topk_cols,
+            &total_slots
+        )) {
+        return NULL;
+    }
+    return decode_split_routes_impl(
+        topk_ptr, n_elem, is_int64, num_experts, e2s_ptr, hit_out_ptr, miss_out_ptr,
+        combine_pos_ptr, slot_prob_ptr, slot_lc_ptr, slot_score_ptr, exp_scores_ptr,
+        tick, max_score_d, topk_cols, total_slots, NULL, 1
+    );
+}
+
+static PyObject *py_decode_split_routes_v2(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long topk_ptr = 0;
+    int n_elem = 0;
+    int is_int64 = 0;
+    int num_experts = 0;
+    unsigned long long e2s_ptr = 0;
+    unsigned long long hit_out_ptr = 0;
+    unsigned long long miss_out_ptr = 0;
+    unsigned long long combine_pos_ptr = 0;
+    unsigned long long slot_prob_ptr = 0;
+    unsigned long long slot_lc_ptr = 0;
+    unsigned long long slot_score_ptr = 0;
+    unsigned long long exp_scores_ptr = 0;
+    long long tick = 0;
+    double max_score_d = 32.0;
+    int topk_cols = 8;
+    int total_slots = 0;
+    PyObject *capsule = Py_None;
+    int want_hit_bytes = 1;
+    if (!PyArg_ParseTuple(
+            args,
+            "KiiiKKKKKKKKLdiiOi",
+            &topk_ptr,
+            &n_elem,
+            &is_int64,
+            &num_experts,
+            &e2s_ptr,
+            &hit_out_ptr,
+            &miss_out_ptr,
+            &combine_pos_ptr,
+            &slot_prob_ptr,
+            &slot_lc_ptr,
+            &slot_score_ptr,
+            &exp_scores_ptr,
+            &tick,
+            &max_score_d,
+            &topk_cols,
+            &total_slots,
+            &capsule,
+            &want_hit_bytes
+        )) {
+        return NULL;
+    }
+    return decode_split_routes_impl(
+        topk_ptr, n_elem, is_int64, num_experts, e2s_ptr, hit_out_ptr, miss_out_ptr,
+        combine_pos_ptr, slot_prob_ptr, slot_lc_ptr, slot_score_ptr, exp_scores_ptr,
+        tick, max_score_d, topk_cols, total_slots, capsule, want_hit_bytes
+    );
+}
+
+static PyObject *pool_select_victims_impl(PyObject *args, int protect_last_hits) {
     PyObject *capsule = NULL;
     int rem = 0;
     int exclude_view_id = -1;
@@ -2908,6 +3182,18 @@ static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
             prot_mask[ps] = 1u;
         }
     }
+    if (protect_last_hits && r->last_n_hits > 0) {
+        int n_last = r->last_n_hits;
+        if (n_last > 1024) {
+            n_last = 1024;
+        }
+        for (int i = 0; i < n_last; i++) {
+            int32_t ps = r->last_hit_slots[i];
+            if (ps >= 0 && ps < S) {
+                prot_mask[ps] = 1u;
+            }
+        }
+    }
 
     const uint8_t *slot_ready = r->slot_ready;
     const int32_t *owners = (const int32_t *)(uintptr_t)owner_layer_ptr;
@@ -2920,12 +3206,38 @@ static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
     int n_cand = 0;
     int n_pool = 0;
     int64_t *lc_scratch = r->evict_lc_scratch;
+    const bool try_small_fast = (!is_prefill && rem <= 2);
+    slot_prio_t fast_best[2];
+    int n_fast = 0;
 
     for (int s = 0; s < S; s++) {
         if (slot_ready[s] == 0u || prot_mask[s] != 0u) continue;
         int32_t ow = owners[s];
         if (exclude_view_id >= 0 && ow == exclude_view_id) continue;
         n_cand++;
+        if (try_small_fast && (ow < 0 || prob[s] != 0u)) {
+            slot_prio_t cand;
+            cand.slot = (int32_t)s;
+            cand.prio = (ow < 0)
+                ? (-2e6 + (double)s * 1e-9)
+                : (-1e6 + (double)last_call[s] * 1e-9);
+            if (n_fast < rem) {
+                fast_best[n_fast++] = cand;
+                if (n_fast == 2 && slot_prio_less(fast_best[0], fast_best[1])) {
+                    /* keep max-heap order: fast_best[0] is larger (worst of top-2) */
+                    slot_prio_t tmp = fast_best[0];
+                    fast_best[0] = fast_best[1];
+                    fast_best[1] = tmp;
+                }
+            } else if (slot_prio_less(cand, fast_best[0])) {
+                fast_best[0] = cand;
+                if (rem == 2 && slot_prio_less(fast_best[0], fast_best[1])) {
+                    slot_prio_t tmp = fast_best[0];
+                    fast_best[0] = fast_best[1];
+                    fast_best[1] = tmp;
+                }
+            }
+        }
         if (!is_prefill && lru_window_frac > 0.0 && lru_window_frac < 1.0) {
             bool below_fl = (ow >= 0 && ow < n_layers && l_cnt[ow] <= l_flr[ow]);
             if (prob[s] == 0u && !below_fl) {
@@ -2934,12 +3246,21 @@ static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
         }
     }
 
+    if (try_small_fast && n_fast >= rem) {
+        memset(prot_mask, 0, (size_t)S);
+        PyBuffer_Release(&prot_buf);
+        int32_t picked[2];
+        for (int i = 0; i < rem; i++) {
+            picked[i] = fast_best[i].slot;
+        }
+        return PyBytes_FromStringAndSize(
+            (const char *)picked, (Py_ssize_t)rem * (Py_ssize_t)sizeof(int32_t)
+        );
+    }
+
     int take = (rem < n_cand) ? rem : n_cand;
     if (take <= 0) {
-        for (int i = 0; i < n_prot; i++) {
-            int32_t ps = prot_slots[i];
-            if (ps >= 0 && ps < S) prot_mask[ps] = 0u;
-        }
+        memset(prot_mask, 0, (size_t)S);
         PyBuffer_Release(&prot_buf);
         return PyBytes_FromStringAndSize("", 0);
     }
@@ -3011,10 +3332,7 @@ static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
         }
     }
 
-    for (int i = 0; i < n_prot; i++) {
-        int32_t ps = prot_slots[i];
-        if (ps >= 0 && ps < S) prot_mask[ps] = 0u;
-    }
+    memset(prot_mask, 0, (size_t)S);
     PyBuffer_Release(&prot_buf);
 
     int32_t picked[64];
@@ -3024,6 +3342,245 @@ static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
     return PyBytes_FromStringAndSize(
         (const char *)picked, (Py_ssize_t)heap_sz * (Py_ssize_t)sizeof(int32_t)
     );
+}
+
+static PyObject *py_pool_select_victims(PyObject *self, PyObject *args) {
+    (void)self;
+    return pool_select_victims_impl(args, 0);
+}
+
+static PyObject *py_pool_select_victims_v2(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *prefix = NULL;
+    int protect_last_hits = 0;
+    Py_ssize_t n = PyTuple_GET_SIZE(args);
+    if (n < 1) {
+        PyErr_SetString(PyExc_TypeError, "pool_select_victims_v2 expected protect_last_hits");
+        return NULL;
+    }
+    protect_last_hits = (int)PyLong_AsLong(PyTuple_GET_ITEM(args, n - 1));
+    if (protect_last_hits == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    prefix = PyTuple_GetSlice(args, 0, n - 1);
+    if (prefix == NULL) {
+        return NULL;
+    }
+    PyObject *out = pool_select_victims_impl(prefix, protect_last_hits ? 1 : 0);
+    Py_DECREF(prefix);
+    return out;
+}
+
+static int la_bucket(int rows) {
+    if (rows <= 1) {
+        return 0;
+    }
+    if (rows <= 3) {
+        return 1;
+    }
+    return 2;
+}
+
+static PyObject *py_la_collect_cold(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long pinned_ptr = 0;
+    int rows = 0;
+    int cols_stride = 0;
+    int rank_cols = 0;
+    int is_i64 = 0;
+    unsigned long long next_e2s_ptr = 0;
+    int num_experts = 0;
+    unsigned long long la_hits_ptr = 0;
+    unsigned long long la_tot_ptr = 0;
+    double min_prob = 0.0;
+    unsigned long long snap_out_ptr = 0;
+    unsigned long long stage_ptr = 0;
+    int stage_n_elem = 0;
+    int stage_topk = 0;
+    int stage_is_i64 = 0;
+    int stage_num_experts = 0;
+    if (!PyArg_ParseTuple(
+            args,
+            "KiiiiKiKKdK|Kiiii",
+            &pinned_ptr,
+            &rows,
+            &cols_stride,
+            &rank_cols,
+            &is_i64,
+            &next_e2s_ptr,
+            &num_experts,
+            &la_hits_ptr,
+            &la_tot_ptr,
+            &min_prob,
+            &snap_out_ptr,
+            &stage_ptr,
+            &stage_n_elem,
+            &stage_topk,
+            &stage_is_i64,
+            &stage_num_experts
+        )) {
+        return NULL;
+    }
+    if (rows < 0 || rows > 8 || rank_cols < 0 || rank_cols > 8 || cols_stride < rank_cols ||
+        num_experts <= 0 || num_experts > 1024 || pinned_ptr == 0 || snap_out_ptr == 0 ||
+        la_hits_ptr == 0 || la_tot_ptr == 0 || next_e2s_ptr == 0) {
+        PyErr_SetString(PyExc_ValueError, "la_collect_cold geometry out of range");
+        return NULL;
+    }
+    if (stage_ptr != 0) {
+        if (stage_num_experts <= 0) {
+            stage_num_experts = num_experts;
+        }
+        if (!(stage_topk > 0 && stage_topk <= 64 && stage_n_elem >= 0 && stage_num_experts <= 1024)) {
+            PyErr_SetString(PyExc_ValueError, "la_collect_cold stage geometry out of range");
+            return NULL;
+        }
+    }
+    const double *hits = (const double *)(uintptr_t)la_hits_ptr;
+    const double *tot = (const double *)(uintptr_t)la_tot_ptr;
+    const int32_t *e2s = (const int32_t *)(uintptr_t)next_e2s_ptr;
+    int32_t *snap = (int32_t *)(uintptr_t)snap_out_ptr;
+    int row_live[8];
+    for (int r = 0; r < rows; r++) {
+        if (stage_ptr == 0) {
+            row_live[r] = 1;
+        } else {
+            row_live[r] = 0;
+            for (int k = 0; k < stage_topk; k++) {
+                int idx = r * stage_topk + k;
+                int64_t route_id;
+                if (idx >= stage_n_elem) {
+                    break;
+                }
+                if (stage_is_i64) {
+                    route_id = ((const int64_t *)(uintptr_t)stage_ptr)[idx];
+                } else {
+                    route_id = (int64_t)((const int32_t *)(uintptr_t)stage_ptr)[idx];
+                }
+                if (route_id >= 0 && route_id < (int64_t)stage_num_experts) {
+                    row_live[r] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    int b = la_bucket(rows);
+    uint64_t seen[16] = {0};
+    PyObject *out = PyList_New(0);
+    if (out == NULL) {
+        return NULL;
+    }
+    for (int c = 0; c < rank_cols; c++) {
+        double den = tot[(b * 8) + c];
+        if (den < 1.0) {
+            den = 1.0;
+        }
+        double pr = hits[(b * 8) + c] / den;
+        int pass = pr >= min_prob;
+        for (int r = 0; r < rows; r++) {
+            if (!row_live[r]) {
+                snap[(r * 8) + c] = -1;
+                continue;
+            }
+            int32_t ei;
+            if (is_i64) {
+                ei = (int32_t)((const int64_t *)(uintptr_t)pinned_ptr)[(r * cols_stride) + c];
+            } else {
+                ei = ((const int32_t *)(uintptr_t)pinned_ptr)[(r * cols_stride) + c];
+            }
+            snap[(r * 8) + c] = ei;
+            if (ei < 0 || ei >= num_experts) {
+                continue;
+            }
+            unsigned w = (unsigned)ei >> 6;
+            uint64_t bit = 1ull << ((unsigned)ei & 63u);
+            if ((seen[w] & bit) != 0ull) {
+                continue;
+            }
+            seen[w] |= bit;
+            if (!pass || e2s[ei] >= 0) {
+                continue;
+            }
+            PyObject *item = Py_BuildValue("(id)", (int)ei, pr);
+            if (item == NULL || PyList_Append(out, item) < 0) {
+                Py_XDECREF(item);
+                Py_DECREF(out);
+                return NULL;
+            }
+            Py_DECREF(item);
+        }
+    }
+    return out;
+}
+
+static PyObject *py_la_record_outcomes(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long snap_ptr = 0;
+    int rows = 0;
+    int rank_cols = 0;
+    unsigned long long actual_ptr = 0;
+    int n_actual = 0;
+    int is_i64 = 0;
+    unsigned long long la_hits_ptr = 0;
+    unsigned long long la_tot_ptr = 0;
+    if (!PyArg_ParseTuple(
+            args,
+            "KiiKiiKK",
+            &snap_ptr,
+            &rows,
+            &rank_cols,
+            &actual_ptr,
+            &n_actual,
+            &is_i64,
+            &la_hits_ptr,
+            &la_tot_ptr
+        )) {
+        return NULL;
+    }
+    if (rows < 0 || rows > 8 || rank_cols < 0 || rank_cols > 8 || n_actual < 0 ||
+        snap_ptr == 0 || la_hits_ptr == 0 || la_tot_ptr == 0 ||
+        (n_actual > 0 && actual_ptr == 0)) {
+        PyErr_SetString(PyExc_ValueError, "la_record_outcomes geometry out of range");
+        return NULL;
+    }
+    uint64_t actual_bm[16] = {0};
+    for (int i = 0; i < n_actual; i++) {
+        int64_t e;
+        if (is_i64) {
+            e = ((const int64_t *)(uintptr_t)actual_ptr)[i];
+        } else {
+            e = (int64_t)((const int32_t *)(uintptr_t)actual_ptr)[i];
+        }
+        if (e < 0 || e >= 1024) {
+            continue;
+        }
+        unsigned w = (unsigned)e >> 6;
+        actual_bm[w] |= 1ull << ((unsigned)e & 63u);
+    }
+    const int32_t *snap = (const int32_t *)(uintptr_t)snap_ptr;
+    double *hits = (double *)(uintptr_t)la_hits_ptr;
+    double *tot = (double *)(uintptr_t)la_tot_ptr;
+    int b = la_bucket(rows);
+    for (int c = 0; c < rank_cols; c++) {
+        double total = tot[(b * 8) + c];
+        double hit = hits[(b * 8) + c];
+        for (int r = 0; r < rows; r++) {
+            int32_t e = snap[(r * 8) + c];
+            if (e >= 0) {
+                total += 1.0;
+                if (e < 1024) {
+                    unsigned w = (unsigned)e >> 6;
+                    uint64_t bit = 1ull << ((unsigned)e & 63u);
+                    if ((actual_bm[w] & bit) != 0ull) {
+                        hit += 1.0;
+                    }
+                }
+            }
+        }
+        tot[(b * 8) + c] = total;
+        hits[(b * 8) + c] = hit;
+    }
+    Py_RETURN_NONE;
 }
 
 static PyObject *py_close_reader(PyObject *self, PyObject *args) {
@@ -3053,9 +3610,14 @@ static PyMethodDef methods[] = {
     {"wait_slot_ready", py_wait_slot_ready, METH_VARARGS, "Wait until an in-flight background slot finishes reading."},
     {"wait_role", py_wait_role, METH_VARARGS, "Wait for w13 (0), w2 (1), or all (2) pending reads."},
     {"decode_split_routes", py_decode_split_routes, METH_VARARGS, "Split decode routes into hit/miss views and touch resident hit slots."},
+    {"decode_split_routes_v2", py_decode_split_routes_v2, METH_VARARGS, "decode_split_routes plus last_hit_slots capture and optional hit-bytes."},
     {"pool_select_victims", py_pool_select_victims, METH_VARARGS, "Select lowest-priority eligible victim slots in O(slots) C."},
+    {"pool_select_victims_v2", py_pool_select_victims_v2, METH_VARARGS, "pool_select_victims plus protect_last_hits mask."},
+    {"la_collect_cold", py_la_collect_cold, METH_VARARGS, "Column-major lookahead collect, snapshot, and cold filter."},
+    {"la_record_outcomes", py_la_record_outcomes, METH_VARARGS, "Record lookahead column outcomes from an int32 snapshot."},
     {"stats", py_stats, METH_VARARGS, "Return reader telemetry and registration flags."},
     {"close_reader", py_close_reader, METH_VARARGS, "Close the reader and unregister io_uring resources."},
+    {"stream_sync_spin", py_stream_sync_spin, METH_VARARGS, "Spin then synchronize a CUDA stream. Returns 0 ready, 1 blocking sync, -1 fallback. CUDA errors raise RuntimeError."},
     {NULL, NULL, 0, NULL}
 };
 
