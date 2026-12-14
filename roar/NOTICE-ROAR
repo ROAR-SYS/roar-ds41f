@@ -30,7 +30,8 @@ The ROAR fork includes changes to the following components:
     TileLang MoE workspace allocation and kernel dispatch
     Scheduling and draft-token copying
 
-The fork also includes a two-node launch script, benchmark results,
+The fork also includes a two-node launch script, three- and four-node
+cluster overlay recipes, benchmark results,
 and driver compatibility files for the host configuration used in
 the published measurements.
 

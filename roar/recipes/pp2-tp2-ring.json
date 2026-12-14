@@ -1,0 +1,63 @@
+{
+  "notes": "ROAR overlay over upstream pp2-tp2-ring (4 nodes, switchless cable ring, PP=2 x TP=2, 1M context, 32 streams, 24.0 GiB KV/rank, all routed experts resident, unpruned B=0). Untested on 4-node hardware.",
+  "extends": {
+    "config": "config/cluster.json",
+    "shape": "pp2-tp2-ring"
+  },
+  "set": {
+    "environment": {
+      "ROAR_DSPARK_MARKOV_PATH": "/roar/roar-dspark-markov-bf16.safetensors",
+      "SPARK_DS41F_MOE_SPEC_CAP_B": "0",
+      "SPARK_DS41F_MOE_SPEC_FLOOR": "2"
+    },
+    "container": {
+      "mounts": [
+        [
+          "{checkout}/cache",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{checkout}/roar/weights/roar-dspark-markov-bf16.safetensors",
+          "/roar/roar-dspark-markov-bf16.safetensors",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/model/dspark.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/dspark.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/model/moe.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/model/moe.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/tilelang/mhc.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/tilelang/mhc.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/tilelang/pdl.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/tilelang/pdl.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/tilelang/moe.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/tilelang/moe.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/scheduler/mixin.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/scheduler/mixin.py",
+          "ro"
+        ],
+        [
+          "{checkout}/packages/spark_ds41/spark_ds41/sampling/tilelang_copy.py",
+          "/usr/local/lib/python3.14/dist-packages/spark_ds41/sampling/tilelang_copy.py",
+          "ro"
+        ]
+      ]
+    }
+  }
+}

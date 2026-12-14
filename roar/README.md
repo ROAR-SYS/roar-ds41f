@@ -380,6 +380,65 @@ For correctness comparisons, start with `B=0` and follow the upstream
 [testing procedure](../docs/testing.md). Evaluate approximate
 verification separately.
 
+## 3-Node and 4-Node Recipes (Untested on Hardware)
+
+The benchmarks in this repository were measured on two DGX Sparks
+(`tp2-direct`). The overlays under [`roar/recipes/`](recipes/) extend
+upstream `config/cluster.json` shapes for three- and four-node clusters
+and have been validated against the repository's configuration resolver
+(`spark_ds41f.config.read_cluster`), but have not been benchmarked on
+three- or four-node hardware by this fork.
+
+On three or four DGX Sparks, all routed experts stay resident in memory
+without NVMe expert-slot streaming (`VLLM_DS41_EXPERT_GLOBAL_POOL` is
+not used). The overlays therefore mount the seven resident-path source
+files plus the replacement DSpark draft head and default to unpruned
+target verification (`SPARK_DS41F_MOE_SPEC_CAP_B=0`).
+
+| Recipe | Nodes | Parallelism | Context | Streams | KV / rank | Spec cap default |
+|---|---:|---|---:|---:|---:|---:|
+| [`roar/recipes/tp3-triangle.json`](recipes/tp3-triangle.json) | 3 | TP=3 (switchless triangle) | 1,048,576 | 16 | 4.91 GiB | `B=0` (unpruned) |
+| [`roar/recipes/tp3-switched.json`](recipes/tp3-switched.json) | 3 | TP=3 (switched) | 1,048,576 | 16 | 4.91 GiB | `B=0` (unpruned) |
+| [`roar/recipes/tp4-ring.json`](recipes/tp4-ring.json) | 4 | TP=4 (switchless ring) | 1,048,576 | 32 | 16.50 GiB | `B=0` (unpruned) |
+| [`roar/recipes/tp4-switched.json`](recipes/tp4-switched.json) | 4 | TP=4 (switched) | 1,048,576 | 32 | 16.50 GiB | `B=0` (unpruned) |
+| [`roar/recipes/pp2-tp2-ring.json`](recipes/pp2-tp2-ring.json) | 4 | PP=2 × TP=2 (switchless ring) | 1,048,576 | 32 | 24.0 GiB | `B=0` (unpruned) |
+
+### What is active on 3 and 4 nodes
+
+- **Active**: replacement DSpark Markov draft head (`model/dspark.py` via
+  `ROAR_DSPARK_MARKOV_PATH`, vocab-parallel across TP ranks), TileLang
+  MoE workspace/dispatch and mHC/PDL refinements, scheduler error-type
+  fix, and deterministic copy-drafter indexing (`sampling/tilelang_copy.py`).
+- **Inactive / disabled**: NVMe expert-slot streaming (`expert_slots/_reader.c`,
+  `expert_slots/cache.py`) is not used on resident shapes, and routed-expert
+  pruning defaults to `SPARK_DS41F_MOE_SPEC_CAP_B=0`.
+
+### Usage with upstream `./bin/spark`
+
+1. Check out the `roar` branch and place the verified draft checkpoint at
+   `roar/weights/roar-dspark-markov-bf16.safetensors` inside the checkout
+   on every node (Step 2 above).
+2. Prepare your 3- or 4-node cabling map using the upstream README
+   (`./bin/spark topology ...` / `config/nodes*.local.json`).
+3. Inspect the rendered `docker run` command for a node without starting
+   containers (example for `tp4-ring`):
+
+```sh
+./bin/spark --cluster-config roar/recipes/tp4-ring.json render <node-name>
+```
+
+4. Start or stop the cluster with the upstream cluster controller:
+
+```sh
+./bin/spark --cluster-config roar/recipes/tp4-ring.json cluster start --apply
+./bin/spark --cluster-config roar/recipes/tp4-ring.json cluster stop --apply
+```
+
+Substitute `tp3-triangle.json`, `tp3-switched.json`, `tp4-switched.json`,
+or `pp2-tp2-ring.json` for your cabling. The NVIDIA `580.142`
+memory-saver compatibility files and the 2,200 MHz GB10 thermal clock
+cap below apply identically to each node in 3- and 4-node clusters.
+
 ## Host Thermal & Stability Profile (GB10 2,200 MHz Clock Cap)
 
 Both benchmark nodes ran with the GPU graphics clock range locked to
