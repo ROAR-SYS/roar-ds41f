@@ -1,16 +1,20 @@
-> **ROAR fork** of [christopherowen/spark-ds41f](https://github.com/christopherowen/spark-ds41f).
+> **ROAR fork** of [christopherowen/spark-ds41f](https://github.com/christopherowen/spark-ds41f) · [Install ROAR Final](roar/README.md#run-on-two-sparks)
 >
-> This branch adds a replacement DSpark draft head, optional routed-expert
-> pruning during speculative verification, and changes to expert loading,
-> caching, and kernel dispatch.
+> **Decode throughput on two directly connected DGX Sparks**
 >
-> The published TP=2 benchmarks use approximate verification. Unpruned
-> verification is available separately (`SPARK_DS41F_MOE_SPEC_CAP_B=0`).
+> | Stock vLLM (2× DGX Spark TP=2) | ROAR Final (1214 profa+k32) |
+> | --- | --- |
+> | c1 long-form greedy · 256 tokens · 41.071 tok/s | **54.433 tok/s** (+32.5% across reports) · 48.237 first-seen / 59.869 repeated |
+> | c1 Korean prose · 64 tokens · unreported | **72.909 tok/s** · 96.840 repeated |
+> | c1 Korean reasoning · 256 tokens · unreported | **76.778 tok/s** · 106.300 repeated |
+> | c1 Code-JSON · 192 tokens · unreported | **87.646 tok/s** · 109.420 repeated |
+> | c4 English Sonar prose · 256 tokens/stream · 135.111 tok/s | Unreported for this profile |
+> | c4 Korean aggregate · 128 tokens/stream · unreported | **141.928 tok/s repeated** · 104.683 pooled / 82.923 first-seen |
+> | Process start to ready · unreported | **196.72 s** (seeded JIT cache) · S2 fast verification 0.30–0.43 s |
 >
-> [Fork documentation](roar/README.md) ·
-> [Benchmark report](roar/benchmarks/2026-12-14-roar-tp2-direct-sonar-matrix.json) ·
-> [Release and weights](https://github.com/ROAR-SYS/roar-ds41f/releases/tag/v1.0-roar) ·
-> [Upstream baseline](https://github.com/christopherowen/spark-ds41f/tree/84f5a6092ffbad80125a11b8dd3639eaa3de914f)
+> [Stock vLLM](manifests/benchmarks/2026-12-09-spark-ds41f-1209-direct2.json) uses the upstream 1209 Spark patches, DSpark and 1017 weights. Its c1 result is English Sonar prose. ROAR averages two runs of 11 mixed greedy streams each, including one 192-token check per run. The c1 percentage compares published rates across different prompts, reuse and model revisions. It does not isolate runtime speedup.
+>
+> Decode excludes the initial wait. ROAR pools tokens and decode times within each run, then averages the two rates. First-seen and repeated refer to prompt hashes within a run. They do not establish cache misses or hits. Both c4 rates are aggregate across four streams. [Measurements and definitions](roar/benchmarks/2026-12-18-roar-1214-final-profa-k32-tp2-summary.json).
 
 ---
 

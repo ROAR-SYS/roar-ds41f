@@ -18,22 +18,49 @@ The upstream spark-ds41f project is distributed under the Apache
 License, Version 2.0. The upstream license and applicable attribution
 notices are retained.
 
-Modifications
--------------
+ROAR Final changes and retained components
+------------------------------------------
 
-The ROAR fork includes changes to the following components:
+The original deployment tooling, build tree, historical manifests, 1209
+Spark packages, multi-node recipes and driver compatibility records are
+retained. The TP2 launcher uses a separate 1214 base from the same upstream
+at 585cf27ce4ceaa7bc083a3b6899d7c99daf05406. Its vLLM integration is based
+on vllm-project/vllm f07ca06331e194be6b7ef56504f38a0f258535ee.
+The upstream license, file credits and third-party notices still apply.
 
-    DSpark draft-head weight loading
-    Routed-expert selection during speculative verification
-    Native expert-slot I/O using liburing and CUDA streams
-    Expert-slot caching and I/O prioritization
-    TileLang MoE workspace allocation and kernel dispatch
-    Scheduling and draft-token copying
+ROAR supplies the following runtime files for the 1214 image.
 
-The fork also includes a two-node launch script, three- and four-node
-cluster overlay recipes, benchmark results,
-and driver compatibility files for the host configuration used in
-the published measurements.
+  roar/overlays/spark_ds41/ (adapted from spark-ds41f and vLLM)
+    expert_slots/  _reader.c, cache.py, s2_format.py
+    model/         dspark.py, moe.py
+    sampling/      copy_drafts.py, sink.py, tilelang_copy.py,
+                   w16_copy.py, w16_ring.py, w17_gate.py
+    scheduler/     mixin.py
+    spec_decode/   adaptive_verification.py, dflash.py, dspark.py,
+                   w16_context.py
+    tilelang/      frspec.py, frspec_history.py, frspec_kernels.py,
+                   gemm.py, mhc.py, moe.py, pdl.py, vocab.py
+
+  packages/sparknet/sparknet/oneshot/ (adapted one-shot RoCE)
+    _allgather_tilelang.py, _device.py, _oneshot_tilelang.py,
+    _proxy.py, _roce_proxy.c
+    The proxy retains its local-inference-lab/b12x provenance.
+
+  roar/vllm_overlay/ (adapted vLLM files)
+    renderers/base.py, tokenizers/deepseek_v41.py,
+    v1/worker/gpu/model_runner.py
+
+These files integrate scheduler and tokenizer fixes, clamped adaptive
+verification, sink handling, SM121 dispatch, K64 prefill, expert I/O,
+S2 FastBoot, SuffixSkip, compact vocabulary screening, live history
+rescue and dual CUDA graph selection.
+
+ROAR adds or updates the two-node launcher, streaming packer, adaptive
+GB10 clock controller and systemd unit in roar/scripts/, the vocabulary
+permutation in roar/assets/frspec_order_w16.npz, both README files and
+roar/benchmarks/2026-12-18-roar-1214-final-profa-k32-tp2-summary.json.
+The reference measurements are from the upstream 1209 TP2 report.
+
 
 Related projects
 ----------------
@@ -63,7 +90,8 @@ The separately distributed file:
 
 contains four BF16 tensors for the DSpark draft head.
 
-It does not contain the complete DeepSeek-V4.1-Flash-1017 model.
+The 1214 configuration uses the stock draft head by default.
+The optional v1.0-roar file does not contain the complete DeepSeek-V4.1-Flash-1017 model.
 
 The source-code license does not, by itself, establish licensing
 terms for model weights or separately distributed model artifacts.

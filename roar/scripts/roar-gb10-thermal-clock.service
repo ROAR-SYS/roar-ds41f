@@ -1,0 +1,12 @@
+[Unit]
+Description=ROAR adaptive GB10 thermal clock
+After=nvidia-persistenced.service
+Conflicts=gb10-gpu-clock-cap.service
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/roar-gb10-thermal-clock.py
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=20s
+[Install]
+WantedBy=multi-user.target
